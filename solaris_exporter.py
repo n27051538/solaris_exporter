@@ -1,7 +1,7 @@
 #!/usr/bin/python
 """
 solaris_exporter.py
-version v2025Jan16
+version v2026Dec16
     2020 Jan 31. Initial
     2020 Feb 04. Added UpTime in UpTimeCollector.
     2020 Feb 09. Added DiskErrorCollector, ZpoolCollector, FmadmCollector, SVCSCollector, FCinfoCollector
@@ -14,6 +14,22 @@ version v2025Jan16
     2022 May 04. Added LdomsLsCollector (https://github.com/n27051538/solaris_exporter/discussions/11) .
     2025 Jan 16. Added InventoryCPUCollector, InventoryMemCollector, InventoryOSinfoCollector
                   - all for inventory requests in prometheus
+    2026 Dec 16. Added two-way SSL (mutual TLS / mTLS) support for secure metrics scraping.                  
+                 MisSpellFix - Fixes the typo in the CpuTimeCollector statistic label ('oiwait' -> 'iowait') and removes
+                               trailing spaces in the CpuLoadCollector 'load5m' label.
+                 CompFix - Wraps multiple exception types in parentheses (except (IndexError, ValueError):) in DiskSpaceCollector
+                           and InventoryMemCollector so the file parses under Python 3.3 and 3.7 as well as Python 2.7;
+                         - defines the missing inventory_mem_collector_timeouts and inventory_mem_collector_errors counters
+                           in InventoryMemCollector;
+                         - changes line.split(" ") to line.split() when parsing prctl and prtconf output;
+                         - prevents UnboundLocalError in NetworkCollector and PerZoneCpuCollector on empty/error states;
+                         - restricts MetaDBCollector fault flag checks ('W', 'D', 'M') to the flags column before '/dev/';
+                         - fixes missing parentheses on text_object.close() calls.
+                 SslFix  - Adds optional mutual TLS (mTLS) support across Python 2.7, 3.3, and 3.7 without upgrading prometheus_client by extending
+                           _ThreadingSimpleServer and MetricsHandler.factory(registry), deferring do_handshake() to the worker thread inside setup(),
+                           enabling allow_reuse_address = True, logging actual exception details in my_http_error_handler, reading optional
+                           certificate paths from SOLARIS_EXPORTER_SSL_CERT, SOLARIS_EXPORTER_SSL_KEY, and SOLARIS_EXPORTER_SSL_CA
+                           (keeping plain HTTP active when unset, and raising ValueError on partial SSL configuration).
 
 Written by Alexander Golikov for collecting SPARC Solaris metrics for Prometheus.
 
@@ -38,6 +54,8 @@ This exporter provides info about:
   - Solaris Volume Manager disk status (MetaStatCollector, MetaDBCollector).
   - Get info from text files *.prom in folder provided by text_file_path var (TextFileCollector).
   - Inventory infirmation (InventoryCPUCollector, InventoryMemCollector, InventoryOSinfoCollector, DiskSpaceCollector)
+  - Optional mutual TLS (mTLS / two-way SSL) authentication for Prometheus scraping (via SOLARIS_EXPORTER_SSL_* env vars).
+
 
 Installation. To use this exporter you need python2.7 or python3.x and its modules prometheus_client, psutil.
 
@@ -130,6 +148,9 @@ import re
 import subprocess
 import threading
 import socket
+#SslFix Import ssl and sys for Python 2.7/3.3/3.7 mTLS support and error logging
+import ssl
+import sys
 import psutil
 from psutil import _psutil_sunos as cext
 import os
@@ -141,6 +162,10 @@ from collections import namedtuple
 
 exporter_port = 9100
 text_file_path = '/opt/solaris_exporter/'
+#SslFix Optional mTLS certificate paths (also configurable via env vars); leave empty for plain HTTP
+ssl_certfile = os.environ.get('SOLARIS_EXPORTER_SSL_CERT', '')
+ssl_keyfile = os.environ.get('SOLARIS_EXPORTER_SSL_KEY', '')
+ssl_cafile = os.environ.get('SOLARIS_EXPORTER_SSL_CA', '')
 dictionaries_refresh_interval_sec = 600
 disk_operations_dictionary = {
     'reads': 'number of read operations',
@@ -321,13 +346,13 @@ class NetworkCollector(object):
 
     def collect(self):
         with self.network_collector_run_time.time():
+            network_usage = CounterMetricFamily("solaris_exporter_network_usage", 'kstat counters',
+                                                labels=['NIC', 'statistic', 'host'])
             try:
                 net_stats = psutil.net_io_counters(pernic=True)
             except RuntimeError:
                 self.NetworkCollector_Errors.inc()
             else:
-                network_usage = CounterMetricFamily("solaris_exporter_network_usage", 'kstat counters',
-                                                    labels=['NIC', 'statistic', 'host'])
                 for NIC in net_stats:
                     network_usage.add_metric([NIC, 'bytes_sent', host_name], net_stats[NIC].bytes_sent)
                     network_usage.add_metric([NIC, 'bytes_recv', host_name], net_stats[NIC].bytes_recv)
@@ -464,7 +489,7 @@ class CpuLoadCollector(object):
                                                      labels=['host', 'statistic'])
             cpuinfo = os.getloadavg()
             worker_stat_cpu_load.add_metric([host_name, 'load1m'], cpuinfo[0])
-            worker_stat_cpu_load.add_metric([host_name, 'load5m  '], cpuinfo[1])
+            worker_stat_cpu_load.add_metric([host_name, 'load5m'], cpuinfo[1])
             worker_stat_cpu_load.add_metric([host_name, 'load15m'], cpuinfo[2])
             cpuinfo = len(psutil.cpu_percent(interval=None, percpu=True))
             worker_stat_cpu_load.add_metric([host_name, 'vcpu'], cpuinfo)
@@ -486,7 +511,8 @@ class CpuTimeCollector(object):
             worker_stat_cpu_time.add_metric([host_name, 'user'], cpuinfo.user)
             worker_stat_cpu_time.add_metric([host_name, 'system'], cpuinfo.system)
             worker_stat_cpu_time.add_metric([host_name, 'idle'], cpuinfo.idle)
-            worker_stat_cpu_time.add_metric([host_name, 'oiwait'], cpuinfo.iowait)
+            #MisSpellFix Fixed typo in statistic label ('oiwait' -> 'iowait')
+            worker_stat_cpu_time.add_metric([host_name, 'iowait'], cpuinfo.iowait)
         yield worker_stat_cpu_time
 
 
@@ -646,7 +672,8 @@ class DiskSpaceCollector(object):
             zfs_root_string = line.split()
             try:
                 zfs_total = float(zfs_root_string[1]) * 1024
-            except IndexError, ValueError:
+            #CompFix Wrap multiple exception types in parentheses for Python 2/3 compatibility
+            except (IndexError, ValueError):
                 zfs_total = 0
 
         inventory_space_family = GaugeMetricFamily('solaris_exporter_inventory_diskspace_gb', 'diskspace inventory',
@@ -661,7 +688,8 @@ class DiskSpaceCollector(object):
             for key in disk_dictionary:
                 try:
                     value = float(disk_dictionary[key][2])
-                except IndexError, ValueError:
+                #CompFix Wrap multiple exception types in parentheses for Python 2/3 compatibility
+                except (IndexError, ValueError):
                     value = 0
                 inventory_space = inventory_space + value
             if inventory_space == 0:
@@ -716,6 +744,13 @@ class InventoryMemCollector(object):
     """
     # timeout how match seconds is allowed to collect data
     max_time_to_run = 4
+    #CompFix Define missing error and timeout counters referenced in collect()
+    inventory_mem_collector_timeouts = Counter('solaris_exporter_inventory_memory_timeouts',
+                                               'Number of times when collector ran' +
+                                               ' more than ' + str(max_time_to_run) + ' seconds')
+    inventory_mem_collector_errors = Counter('solaris_exporter_inventory_memory_errors',
+                                             'Number of times when collector ran' +
+                                             ' with errors')
     inventory_mem_collector_run_time = Gauge('solaris_exporter_inventory_memory_processing',
                                              'Time spent processing request')
 
@@ -735,11 +770,13 @@ class InventoryMemCollector(object):
                 for line in lines:
                     line = line.strip()
                     if any(s in line for s in ['privileged']):
-                        memkeyvalue = line.split(" ")
+                        #CompFix Split on arbitrary whitespace instead of a single space
+                        memkeyvalue = line.split()
                         try:
                             swap = memkeyvalue[2]
                             swap = round(float(swap) / 1024 / 1024 / 1024, 1)
-                        except IndexError, ValueError:
+                        #CompFix Wrap multiple exception types in parentheses for Python 2/3 compatibility
+                        except (IndexError, ValueError):
                             swap = 0
 
             mem = 0
@@ -750,11 +787,13 @@ class InventoryMemCollector(object):
                 for line in lines:
                     line = line.strip()
                     if any(s in line for s in ['Megabytes']):
-                        memkeyvalue = line.split(" ")
+                        #CompFix Split on arbitrary whitespace instead of a single space
+                        memkeyvalue = line.split()
                         try:
                             mem = memkeyvalue[2]
                             mem = round(float(mem) / 1024, 1)
-                        except IndexError, ValueError:
+                        #CompFix Wrap multiple exception types in parentheses for Python 2/3 compatibility
+                        except (IndexError, ValueError):
                             mem = 0
             else:
                 self.inventory_mem_collector_errors.inc()
@@ -790,7 +829,7 @@ class InventoryOSinfoCollector(object):
             # pretty_name
             with open('/etc/release', 'r') as text_object:
                 output = text_object.read()
-                text_object.close
+                text_object.close()
                 lines = output.splitlines()
                 pretty_name = lines[0].strip()
 
@@ -934,14 +973,14 @@ class PerZoneCpuCollector(object):
                         per_zone_usage_dict[zone_sys_number].get(statistic, 0.0) + float(value)
                 # evacuate stored in dictionaries info into metrics
                 for zone_sys_number in per_zone_usage_dict.keys():
+                    local_zone_name = zonename_dict.get(zone_sys_number, 'sys_zone_' + zone_sys_number)
+                    pset_number = zone_pset_dict.get(zone_sys_number, 'unknown')
+                    cpus_in_pset = pset_dictionary.get(pset_number, 0)
                     for statistic in per_zone_usage_dict[zone_sys_number].keys():
-                        local_zone_name = zonename_dict.get(zone_sys_number, 'sys_zone_' + zone_sys_number)
-                        pset_number = zone_pset_dict.get(zone_sys_number, 'unknown')
                         stat_desc = per_zone_cpu_counters_dictionary.get(statistic, 'unknown')
                         value = per_zone_usage_dict.get(zone_sys_number, {}).get(statistic, 0.0)
                         if statistic in ['cpu_nsec_kernel', 'cpu_nsec_user']:
                             statistic = statistic[9:]
-                            cpus_in_pset = pset_dictionary.get(pset_number, 0)
                             try:
                                 value = value / cpus_in_pset / 1000000000  # translate nsec in sec
                             except ZeroDivisionError:
@@ -1220,8 +1259,8 @@ class MetaDBCollector(object):
                                            labels=['host'])
                 faults = 0
                 for line in lines:
-                    line = line.strip()
-                    if any(s in line for s in ['W', 'D', 'M']):
+                    flags_part = line.split('/dev/')[0]
+                    if any(s in flags_part for s in ['W', 'D', 'M']):
                         faults += 1
                 metadb.add_metric([host_name], float(faults))
                 yield metadb
@@ -1278,7 +1317,7 @@ class TextFileCollector(object):
                     output = text_object.read()
                     for family in text_string_to_metric_families(output):
                         yield family
-                    text_object.close
+                    text_object.close()
 
 
 class LdomsLsCollector(object):
@@ -1437,16 +1476,71 @@ from prometheus_client import MetricsHandler
 
 class _ThreadingSimpleServer(ThreadingMixIn, HTTPServer):
     daemon_threads = True
+    #SslFix Allow immediate port reuse on exporter restart
+    allow_reuse_address = True
 
 
-def start_http_server(port, addr='', registry=REGISTRY):
+#SslFix Wrap listening socket for mutual TLS across Python 2.7, 3.3, and 3.7
+def _wrap_mtls_socket(sock, certfile, keyfile, cafile):
+    if hasattr(ssl, 'SSLContext'):
+        proto = getattr(ssl, 'PROTOCOL_TLS_SERVER', None)
+        if proto is None:
+            proto = getattr(ssl, 'PROTOCOL_TLSv1_2', ssl.PROTOCOL_SSLv23)
+        ctx = ssl.SSLContext(proto)
+        if hasattr(ssl, 'OP_NO_SSLv2'):
+            ctx.options |= ssl.OP_NO_SSLv2
+        if hasattr(ssl, 'OP_NO_SSLv3'):
+            ctx.options |= ssl.OP_NO_SSLv3
+        if hasattr(ssl, 'OP_NO_TLSv1'):
+            ctx.options |= ssl.OP_NO_TLSv1
+        if hasattr(ssl, 'OP_NO_TLSv1_1'):
+            ctx.options |= ssl.OP_NO_TLSv1_1
+        ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
+        ctx.load_verify_locations(cafile=cafile)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        return ctx.wrap_socket(
+            sock,
+            server_side=True,
+            do_handshake_on_connect=False,
+        )
+    proto = getattr(ssl, 'PROTOCOL_TLSv1_2', ssl.PROTOCOL_SSLv23)
+    return ssl.wrap_socket(
+        sock,
+        keyfile=keyfile,
+        certfile=certfile,
+        server_side=True,
+        cert_reqs=ssl.CERT_REQUIRED,
+        ssl_version=proto,
+        ca_certs=cafile,
+        do_handshake_on_connect=False,
+    )
+
+
+def start_http_server(port, addr='', registry=REGISTRY, certfile='', keyfile='', cafile=''):
     """Starts an HTTP server for prometheus metrics as a daemon thread"""
 
     def my_http_error_handler(request, client_address):
-        print('Request from ' + client_address[0] + ':' + str(client_address[1]) + ' dropped. Broken pipe.')
+        #SslFix Include exception details so TLS handshake failures are distinguishable from broken pipes
+        err = sys.exc_info()[1]
+        print('Request from ' + client_address[0] + ':' + str(client_address[1]) + ' dropped: ' + str(err))
 
     CustomMetricsHandler = MetricsHandler.factory(registry)
-    httpd = _ThreadingSimpleServer((addr, port), CustomMetricsHandler)
+
+    #SslFix Run TLS handshake inside the request worker thread so accept() cannot block
+    class _MTLSHandler(CustomMetricsHandler):
+        def setup(self):
+            CustomMetricsHandler.setup(self)
+            if hasattr(self.connection, 'do_handshake'):
+                self.connection.do_handshake()
+
+    httpd = _ThreadingSimpleServer((addr, port), _MTLSHandler)
+    if any([certfile, keyfile, cafile]):
+        if not all([certfile, keyfile, cafile]):
+            raise ValueError(
+                'Incomplete mTLS configuration: SOLARIS_EXPORTER_SSL_CERT, '
+                'SOLARIS_EXPORTER_SSL_KEY, and SOLARIS_EXPORTER_SSL_CA must all be set'
+            )
+        httpd.socket = _wrap_mtls_socket(httpd.socket, certfile, keyfile, cafile)
     httpd.handle_error = my_http_error_handler
     t = threading.Thread(target=httpd.serve_forever)
     t.daemon = True
@@ -1519,7 +1613,13 @@ if __name__ == '__main__':
         ])
 
     # start webserver and register selected collectors in prometheus.client library
-    start_http_server(exporter_port)
+    #SslFix Pass optional mTLS cert/key/CA paths; plain HTTP stays active when unset
+    start_http_server(
+        exporter_port,
+        certfile=ssl_certfile,
+        keyfile=ssl_keyfile,
+        cafile=ssl_cafile,
+    )
     for c in collectors:
         REGISTRY.register(c)
 

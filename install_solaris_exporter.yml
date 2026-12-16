@@ -22,6 +22,15 @@
             state: directory
           vars:
             ansible_become: yes
+        - name: "{{ dest_folder }}/web.config dir creation"
+          file:
+            path: "{{ dest_folder }}/web.config"
+            group: "{{ group }}"
+            owner: "{{ owner }}"
+            mode: "0750"
+            state: directory
+          vars:
+            ansible_become: yes            
         - name: "Per-file copy to {{ dest_folder }}"
           copy:
             src:   "{{ item }}"
@@ -34,6 +43,20 @@
           register: copy_files
           vars:
             ansible_become: no
+        - name: "Copy mTLS certificates and key to {{ dest_folder }}/web.config"
+          copy:
+            src:   "{{ item.src }}"
+            dest:  "{{ dest_folder }}/web.config/{{ item.dest }}"
+            owner: "{{ owner }}"
+            group: "{{ group }}"
+            mode:  "{{ item.mode }}"
+          with_items:
+            - { src: "{{ ssl_cert_src }}", dest: "node_cert_signed", mode: "0644" }
+            - { src: "{{ ssl_key_src }}",  dest: "node_key",         mode: "0600" }
+            - { src: "{{ ssl_ca_src }}",   dest: "prom-server-ca",   mode: "0644" }
+          register: copy_certs
+          vars:
+            ansible_become: yes            
     - name: "install python27 and psutil for Solaris 10"
       block:
         - name: "check DNS for Solaris 10"
@@ -251,9 +274,9 @@
         name: "svc:/prometheus/solaris_exporter"
         enabled: "yes"
         state: "restarted"
-      when:
-        - "copy_files.changed is defined"
-        - "copy_files.changed == true"
+      when: >
+        (copy_files.changed is defined and copy_files.changed) or
+        (copy_certs.changed is defined and copy_certs.changed)
     - name: "Check that solaris_exporter is running"
       service:
         name: "svc:/prometheus/solaris_exporter"

@@ -3,6 +3,10 @@
 run_binary="solaris_exporter.py"
 service_user="monitor"
 service_group="monitor"
+ssl_dir="/opt/solaris_exporter/web.config"
+ssl_cert="${ssl_dir}/node_cert_signed"
+ssl_key="${ssl_dir}/node_key"
+ssl_ca="${ssl_dir}/prom-server-ca"
 
 os=$(uname -r)
 if [[ "$os" == "5.11" ]]; then
@@ -34,7 +38,12 @@ function InstallService {
         <exec_method type='method' name='start' exec='${python} ${work_dir}/${run_binary}' timeout_seconds='60'>
             <method_context>
                 <method_credential user='${service_user}' group='${service_group}' />
-                <method_environment><envvar name="LC_ALL" value="C" /></method_environment>
+                <method_environment>
+                    <envvar name="LC_ALL" value="C" />
+                    <envvar name="SOLARIS_EXPORTER_SSL_CERT" value="${ssl_cert}" />
+                    <envvar name="SOLARIS_EXPORTER_SSL_KEY" value="${ssl_key}" />
+                    <envvar name="SOLARIS_EXPORTER_SSL_CA" value="${ssl_ca}" />
+                </method_environment>
              </method_context>
         </exec_method>
         <exec_method type='method' name='stop' exec=':kill' timeout_seconds='60' />
