@@ -14,7 +14,7 @@ version v2026Dec16
     2022 May 04. Added LdomsLsCollector (https://github.com/n27051538/solaris_exporter/discussions/11) .
     2025 Jan 16. Added InventoryCPUCollector, InventoryMemCollector, InventoryOSinfoCollector
                   - all for inventory requests in prometheus
-    2026 Dec 16. Added two-way SSL (mutual TLS / mTLS) support for secure metrics scraping.                  
+    2026 Dec 16. Added two-way SSL (mutual TLS / mTLS) support for secure metrics scraping.
                  MisSpellFix - Fixes the typo in the CpuTimeCollector statistic label ('oiwait' -> 'iowait') and removes
                                trailing spaces in the CpuLoadCollector 'load5m' label.
                  CompFix - Wraps multiple exception types in parentheses (except (IndexError, ValueError):) in DiskSpaceCollector
@@ -22,7 +22,9 @@ version v2026Dec16
                          - defines the missing inventory_mem_collector_timeouts and inventory_mem_collector_errors counters
                            in InventoryMemCollector;
                          - changes line.split(" ") to line.split() when parsing prctl and prtconf output;
-                         - prevents UnboundLocalError in NetworkCollector and PerZoneCpuCollector on empty/error states;
+                         - prevents UnboundLocalError in NetworkCollector, PerZoneCpuCollector, FCinfoCollector, and
+                           get_disk_dictionary() on missing fields or error states;
+                         - guards against IndexError in get_disk_dictionary() and InventoryOSinfoCollector;
                          - restricts MetaDBCollector fault flag checks ('W', 'D', 'M') to the flags column before '/dev/';
                          - fixes missing parentheses on text_object.close() calls.
                  SslFix  - Adds optional mutual TLS (mTLS) support across Python 2.7, 3.3, and 3.7 without upgrading prometheus_client by extending
@@ -30,6 +32,7 @@ version v2026Dec16
                            enabling allow_reuse_address = True, logging actual exception details in my_http_error_handler, reading optional
                            certificate paths from SOLARIS_EXPORTER_SSL_CERT, SOLARIS_EXPORTER_SSL_KEY, and SOLARIS_EXPORTER_SSL_CA
                            (keeping plain HTTP active when unset, and raising ValueError on partial SSL configuration).
+
 
 Written by Alexander Golikov for collecting SPARC Solaris metrics for Prometheus.
 
@@ -290,16 +293,18 @@ def get_disk_dictionary():
             if "Soft" in iostatEn_line:
                 diskstrings = iostatEn_line.split()
                 admin_disk_name.append(diskstrings[0])
+                # init default one_disk_desc
+                one_disk_desc = "virtual/unknown"  
             elif "Vendor" in iostatEn_line:
                 one_disk_desc = re.sub(r'Vendor: (.*[^ ]) *Product: (.*[^ ]) *(Revision|Size).*', r'\1 \2',
                                        iostatEn_line)
                 one_disk_desc = re.sub(r' +', ' ', one_disk_desc)  # replace double spaces by one space
-                # disk_dictionary.update({kernel_disk_name[j]: [admin_disk_name[j], one_disk_desc, disk_size[j]]})
-                # j += 1
             elif "Size" in iostatEn_line:
                 size = re.sub(r'Size: .*<(.*[^ ]) bytes>.*', r'\1', iostatEn_line)
                 disk_size.append(size)
-                disk_dictionary.update({kernel_disk_name[j]: [admin_disk_name[j], one_disk_desc, disk_size[j]]})
+                #CompFix Guard against IndexError if iostat -E and iostat -En disk counts differ
+                if j < len(kernel_disk_name) and j < len(admin_disk_name):
+                    disk_dictionary.update({kernel_disk_name[j]: [admin_disk_name[j], one_disk_desc, disk_size[j]]})                
                 j += 1
     return (disk_dictionary)
 
@@ -831,7 +836,9 @@ class InventoryOSinfoCollector(object):
                 output = text_object.read()
                 text_object.close()
                 lines = output.splitlines()
-                pretty_name = lines[0].strip()
+                #CompFix Guard against IndexError if /etc/release is empty
+                if lines:                
+                    pretty_name = lines[0].strip()
 
             inventory_os = GaugeMetricFamily("solaris_exporter_inventory_osinfo", 'os inventory information',
                                              labels=['host', 'pretty_name', 'uname_v', 'model', 'virttype', 'vmname'])
@@ -841,21 +848,24 @@ class InventoryOSinfoCollector(object):
                                                                          self.max_time_to_run)
             if task_return_code == 0 and task_timeouted is False:
                 lines = output.splitlines()
-                uname_v = lines[0].strip()
+                #CompFix Guard against IndexError on empty uname output
+                if lines:
+                    uname_v = lines[0].strip()
 
             # model
             output, task_return_code, task_timeouted = run_shell_command("/usr/sbin/prtconf -b", self.max_time_to_run)
             if task_return_code == 0 and task_timeouted is False:
                 lines = output.splitlines()
-                line = lines[0]
-                line = line.strip()
-                modelkeyvalue = line.split(":")
-                try:
-                    model = modelkeyvalue[1]
-                    model = model.strip()
-                    model = model.replace("SUNW,", "").replace("ORCL,", "")
-                except IndexError:
-                    model = 'unknown'
+                #CompFix Guard against IndexError on empty prtconf -b output
+                if lines:
+                    line = lines[0].strip()
+                    modelkeyvalue = line.split(":")
+                    try:
+                        model = modelkeyvalue[1]
+                        model = model.strip()
+                        model = model.replace("SUNW,", "").replace("ORCL,", "")
+                    except IndexError:
+                        model = 'unknown'
 
             # virttype, vmname
             if zonename != "global":
@@ -1082,6 +1092,8 @@ class FCinfoCollector(object):
                                            labels=['device', 'stat', 'host'])
                 fc_total_paths = {}
                 fc_active_paths = {}
+                #CompFix Initialize default device name before parsing mpathadm output
+                device = "unknown"
                 for line in lines:
                     content = line.strip()
                     if '/dev/rdsk/' in content:
