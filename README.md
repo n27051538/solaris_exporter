@@ -19,6 +19,22 @@ Also work on x86 platform, community-tested with Openindiana (x86) (OI-hipster-m
  - 2022 May 04. Added LdomsLsCollector due to [discussion](https://github.com/n27051538/solaris_exporter/discussions/11).
  - 2025 Jan 16. Added InventoryCPUCollector, InventoryMemCollector, InventoryOSinfoCollector
                   - all for inventory requests in prometheus
+ - 2026 Dec 16. Added two-way SSL (mutual TLS / mTLS) support for secure metrics scraping.                  
+                MisSpellFix - Fixes the typo in the CpuTimeCollector statistic label ('oiwait' -> 'iowait') and removes
+                              trailing spaces in the CpuLoadCollector 'load5m' label.
+                CompFix - Wraps multiple exception types in parentheses (except (IndexError, ValueError):) in DiskSpaceCollector
+                          and InventoryMemCollector so the file parses under Python 3.3 and 3.7 as well as Python 2.7;
+                        - defines the missing inventory_mem_collector_timeouts and inventory_mem_collector_errors counters
+                          in InventoryMemCollector;
+                        - changes line.split(" ") to line.split() when parsing prctl and prtconf output;
+                        - prevents UnboundLocalError in NetworkCollector and PerZoneCpuCollector on empty/error states;
+                        - restricts MetaDBCollector fault flag checks ('W', 'D', 'M') to the flags column before '/dev/';
+                        - fixes missing parentheses on text_object.close() calls.
+                SslFix  - Adds optional mutual TLS (mTLS) support across Python 2.7, 3.3, and 3.7 without upgrading prometheus_client by extending
+                          _ThreadingSimpleServer and MetricsHandler.factory(registry), deferring do_handshake() to the worker thread inside setup(),
+                          enabling allow_reuse_address = True, logging actual exception details in my_http_error_handler, reading optional
+                          certificate paths from SOLARIS_EXPORTER_SSL_CERT, SOLARIS_EXPORTER_SSL_KEY, and SOLARIS_EXPORTER_SSL_CA
+                          (keeping plain HTTP active when unset, and raising ValueError on partial SSL configuration).
     
     
 ## Provides info about:
@@ -41,6 +57,7 @@ Also work on x86 platform, community-tested with Openindiana (x86) (OI-hipster-m
   - Get info from text files *.prom in folder provided by text_file_path var (TextFileCollector).
   - LDOM info via 'ldm list' (LdomsLsCollector), requires auth 'solaris.ldoms.read'.
   - Inventory infirmation (InventoryCPUCollector, InventoryMemCollector, InventoryOSinfoCollector, DiskSpaceCollector)
+  - Optional mutual TLS (mTLS / two-way SSL) authentication for Prometheus scraping (via SOLARIS_EXPORTER_SSL_* env vars).
 
 ## Grafana dashboard.
 Dashboard config is located in file grafana-dashboard-solaris.json  
