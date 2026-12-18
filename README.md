@@ -19,7 +19,7 @@ Also work on x86 platform, community-tested with Openindiana (x86) (OI-hipster-m
  - 2022 May 04. Added LdomsLsCollector due to [discussion](https://github.com/n27051538/solaris_exporter/discussions/11).
  - 2025 Jan 16. Added InventoryCPUCollector, InventoryMemCollector, InventoryOSinfoCollector
                   - all for inventory requests in prometheus
- - 2026 Dec 16. Added two-way SSL (mutual TLS / mTLS) support for secure metrics scraping.                  
+ - 2026 Dec 16. Added two-way SSL (mutual TLS / mTLS) support for secure metrics scraping.
                 MisSpellFix - Fixes the typo in the CpuTimeCollector statistic label ('oiwait' -> 'iowait') and removes
                               trailing spaces in the CpuLoadCollector 'load5m' label.
                 CompFix - Wraps multiple exception types in parentheses (except (IndexError, ValueError):) in DiskSpaceCollector
@@ -27,7 +27,9 @@ Also work on x86 platform, community-tested with Openindiana (x86) (OI-hipster-m
                         - defines the missing inventory_mem_collector_timeouts and inventory_mem_collector_errors counters
                           in InventoryMemCollector;
                         - changes line.split(" ") to line.split() when parsing prctl and prtconf output;
-                        - prevents UnboundLocalError in NetworkCollector and PerZoneCpuCollector on empty/error states;
+                        - prevents UnboundLocalError in NetworkCollector, PerZoneCpuCollector, FCinfoCollector, and
+                          get_disk_dictionary() on missing fields or error states;
+                        - guards against IndexError in get_disk_dictionary() and InventoryOSinfoCollector;
                         - restricts MetaDBCollector fault flag checks ('W', 'D', 'M') to the flags column before '/dev/';
                         - fixes missing parentheses on text_object.close() calls.
                 SslFix  - Adds optional mutual TLS (mTLS) support across Python 2.7, 3.3, and 3.7 without upgrading prometheus_client by extending
@@ -35,29 +37,61 @@ Also work on x86 platform, community-tested with Openindiana (x86) (OI-hipster-m
                           enabling allow_reuse_address = True, logging actual exception details in my_http_error_handler, reading optional
                           certificate paths from SOLARIS_EXPORTER_SSL_CERT, SOLARIS_EXPORTER_SSL_KEY, and SOLARIS_EXPORTER_SSL_CA
                           (keeping plain HTTP active when unset, and raising ValueError on partial SSL configuration).
+ - 2026 Dec 18. Reliability, caching, and runtime configuration improvements.
+                RelFix  - Prevents UnboundLocalError on errors/timeouts in SVCSCollector and on unexpected kstat keys
+                          in PerZoneCapsCollector;
+                        - adds parse_kstat_line() helper to prevent IndexError across all kstat collectors and get_pset_dictionary();
+                        - switches LdomsLsCollector to key=value dictionary parsing with flag padding and ValueError protection;
+                        - fixes FNULL file descriptor leak on OSError, prevents UnicodeDecodeError via errors='replace', and uses
+                          threading.Event for accurate timeout detection in run_shell_command();
+                        - replaces scrape-counter caching in PrtdiagCollector with thread-safe 600s TTL caching (returning non-zero RC on timeout),
+                          caches heavy prtconf output in InventoryMemCollector for 600s, and prevents overwriting cached dictionaries with empty dicts;
+                        - registers FCinfoCollector, FmadmCollector, PrtdiagCollector, MetaDBCollector, and MetaStatCollector
+                          only when their binaries exist and are executable on the system;
+                        - catches malformed `.prom` file parsing errors in TextFileCollector without failing the entire scrape;
+                        - validates existence and read permissions of mTLS certificate, key, and CA files before binding socket,
+                          and enables legacy ECDHE curve negotiation for OpenSSL 1.0.2 (Solaris 11.3);
+                        - adds SOLARIS_EXPORTER_PORT, SOLARIS_EXPORTER_ADDR, and SOLARIS_EXPORTER_TEXTFILE_PATH env vars
+                          and graceful shutdown on SIGTERM/SIGINT.
     
     
-## Provides info about:
+## Provides:
   - Solaris Zones CPU Usage with processor sets info (PerZoneCpuCollector);
   - Solaris Zones Virtual Memory (SWAP) Resource Capping (PerZoneCapsCollector);
   - Common CPU stats (CpuTimeCollector);
   - Avg Load (CpuLoadCollector);
   - Disk IO (DiskIOCollector);
   - Disk Errors (DiskErrorCollector);
-  - Disk Space (DiskSpaceCollector, requires 'file_dac_search' priv for solaris zones)
+  - Disk Space (DiskSpaceCollector, requires 'file_dac_search' priv for solaris zones);
   - Memory Usage, swap-in, swap-out (MemCollector);
   - Network Interfaces (NetworkCollector);
   - Node time, uptime (CurTimeCollector, UpTimeCollector);
-  - FC links Multipath (FCinfoCollector, /usr/sbin/mpathadm list lu)
+  - FC links Multipath (FCinfoCollector, /usr/sbin/mpathadm list lu);
   - System Services health via 'svcs -x' command (SVCSCollector);
-  - Whole system health via 'fmadm faulty' (FmadmCollector), requires pfexec of '/usr/sbin/fmadm'.
-  - Zpool devices health via 'zpool status' command (ZpoolCollector)
-  - prtdiag -v return code(PrtdiagCollector)
-  - Solaris Volume Manager disk status (MetaStatCollector, MetaDBCollector).
-  - Get info from text files *.prom in folder provided by text_file_path var (TextFileCollector).
-  - LDOM info via 'ldm list' (LdomsLsCollector), requires auth 'solaris.ldoms.read'.
-  - Inventory infirmation (InventoryCPUCollector, InventoryMemCollector, InventoryOSinfoCollector, DiskSpaceCollector)
-  - Optional mutual TLS (mTLS / two-way SSL) authentication for Prometheus scraping (via SOLARIS_EXPORTER_SSL_* env vars).
+  - Whole system health via 'fmadm faulty' (FmadmCollector), requires pfexec of '/usr/sbin/fmadm';
+  - Zpool devices health via 'zpool status' command (ZpoolCollector);
+  - `prtdiag -v` return code with 600s TTL caching (PrtdiagCollector);
+  - Solaris Volume Manager disk status (MetaStatCollector, MetaDBCollector);
+  - Get info from text files `*.prom` in folder provided by `SOLARIS_EXPORTER_TEXTFILE_PATH` (TextFileCollector);
+  - LDOM info via 'ldm list' (LdomsLsCollector), requires auth 'solaris.ldoms.read';
+  - Inventory information (InventoryCPUCollector, InventoryMemCollector, InventoryOSinfoCollector, DiskSpaceCollector);
+  - Optional mutual TLS (mTLS / two-way SSL) authentication for Prometheus scraping (via `SOLARIS_EXPORTER_SSL_*` env vars).
+
+## Environment Variables
+
+All configuration parameters are optional and controlled via environment variables:
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `SOLARIS_EXPORTER_ADDR` | `0.0.0.0` | Bind IP address for the HTTP/HTTPS listener. |
+| `SOLARIS_EXPORTER_PORT` | `9100` | TCP port listened by the exporter. |
+| `SOLARIS_EXPORTER_TEXTFILE_PATH` | `/opt/solaris_exporter/` | Directory scanned for `*.prom` textfile metrics. |
+| `SOLARIS_EXPORTER_SSL_CERT` | `""` (disabled) | Path to the exporter server certificate file (PEM). |
+| `SOLARIS_EXPORTER_SSL_KEY` | `""` (disabled) | Path to the exporter server private key file (PEM). |
+| `SOLARIS_EXPORTER_SSL_CA` | `""` (disabled) | Path to the trusted CA certificate file used to verify Prometheus client certificates. |
+
+> **Note:** If none of `SOLARIS_EXPORTER_SSL_*` variables are set, the exporter serves metrics over plain HTTP. If only a subset of the three SSL variables is defined, or if any file is missing/unreadable, the exporter raises a `ValueError` at startup.
+
 
 ## Grafana dashboard.
 Dashboard config is located in file grafana-dashboard-solaris.json  
