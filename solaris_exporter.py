@@ -1,7 +1,7 @@
 #!/usr/bin/python
 """
 solaris_exporter.py
-version v2026Dec18
+See version in solaris_exporter_build_info metric or exporter_version var below
     2020 Jan 31. Initial
     2020 Feb 04. Added UpTime in UpTimeCollector.
     2020 Feb 09. Added DiskErrorCollector, ZpoolCollector, FmadmCollector, SVCSCollector, FCinfoCollector
@@ -48,6 +48,7 @@ version v2026Dec18
                            and graceful shutdown on SIGTERM/SIGINT.
                          - TextFileCollector will warn if wrong metrics are detected
                          - PrtdiagCollector RC will not be 0 if TimeOuted
+                         - BuildInfoCollector
 
 
 Written by Alexander Golikov for collecting SPARC Solaris metrics for Prometheus.
@@ -72,7 +73,7 @@ This exporter provides:
   - Zpool devices health via 'zpool status' command (ZpoolCollector)
   - Solaris Volume Manager disk status (MetaStatCollector, MetaDBCollector).
   - Get info from text files *.prom in folder provided by text_file_path var (TextFileCollector).
-  - Inventory infirmation (InventoryCPUCollector, InventoryMemCollector, InventoryOSinfoCollector, DiskSpaceCollector)
+  - Inventory infirmation (InventoryCPUCollector, InventoryMemCollector, InventoryOSinfoCollector, DiskSpaceCollector, BuildInfoCollector)
   - Optional mutual TLS (mTLS / two-way SSL) authentication for Prometheus scraping (via SOLARIS_EXPORTER_SSL_* env vars).
   - Configuration via environment variables SOLARIS_EXPORTER_ADDR, SOLARIS_EXPORTER_PORT, SOLARIS_EXPORTER_TEXTFILE_PATH
 
@@ -181,6 +182,7 @@ from prometheus_client import start_http_server
 from glob import glob
 from collections import namedtuple
 
+exporter_version = 'v2026Dec18'
 exporter_port = int(os.environ.get('SOLARIS_EXPORTER_PORT', 9100))
 exporter_addr = os.environ.get('SOLARIS_EXPORTER_ADDR', '0.0.0.0')
 text_file_path = os.environ.get('SOLARIS_EXPORTER_TEXTFILE_PATH', '/opt/solaris_exporter/')
@@ -763,6 +765,23 @@ class CurTimeCollector(object):
                                                      labels=[])
         cur_time_metric_family.add_metric([], time.time())
         yield cur_time_metric_family
+
+
+class BuildInfoCollector(object):
+    """
+    Build and runtime version information for solaris_exporter.
+    """
+
+    def collect(self):
+        build_info = GaugeMetricFamily(
+            'solaris_exporter_build_info',
+            'A metric with a constant \'1\' value labeled by version and python_version from which solaris_exporter was built.',
+            labels=['version', 'python_version', 'host']
+        )
+        python_ver = '%d.%d.%d' % sys.version_info[:3]
+        build_info.add_metric([exporter_version, python_ver, host_name], 1)
+        yield build_info
+
 
 
 class InventoryCPUCollector(object):
@@ -1762,6 +1781,7 @@ if __name__ == '__main__':
 
     # collectors enabled for all zones:
     collectors = [
+        BuildInfoCollector(),
         InventoryOSinfoCollector(),
         InventoryMemCollector(),
         InventoryCPUCollector(),
