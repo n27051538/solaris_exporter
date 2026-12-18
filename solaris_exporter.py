@@ -1,7 +1,7 @@
 #!/usr/bin/python
 """
 solaris_exporter.py
-version v2026Dec16
+version v2026Dec18
     2020 Jan 31. Initial
     2020 Feb 04. Added UpTime in UpTimeCollector.
     2020 Feb 09. Added DiskErrorCollector, ZpoolCollector, FmadmCollector, SVCSCollector, FCinfoCollector
@@ -32,6 +32,22 @@ version v2026Dec16
                            enabling allow_reuse_address = True, logging actual exception details in my_http_error_handler, reading optional
                            certificate paths from SOLARIS_EXPORTER_SSL_CERT, SOLARIS_EXPORTER_SSL_KEY, and SOLARIS_EXPORTER_SSL_CA
                            (keeping plain HTTP active when unset, and raising ValueError on partial SSL configuration).
+    2026 Dec 18. Reliability, caching, and runtime configuration improvements.
+                 RelFix  - Prevents UnboundLocalError on errors/timeouts in SVCSCollector (early return) and on unexpected kstat keys
+                           in PerZoneCapsCollector;
+                         - adds parse_kstat_line() helper to prevent IndexError across all kstat collectors and get_pset_dictionary();
+                         - switches LdomsLsCollector to key=value dictionary parsing with flag padding and ValueError protection;
+                         - fixes FNULL file descriptor leak on OSError, prevents UnicodeDecodeError via errors='replace', and uses
+                           threading.Event for accurate timeout detection in run_shell_command();
+                         - replaces scrape-counter caching in PrtdiagCollector with thread-safe 600s TTL caching, caches heavy
+                           prtconf output in InventoryMemCollector for 600s, and prevents overwriting cached dictionaries with empty dicts;
+                         - registers FCinfoCollector, FmadmCollector, PrtdiagCollector, MetaDBCollector, and MetaStatCollector
+                           only when their binaries exist and are executable on the system;
+                         - validates existence and read permissions of mTLS certificate, key, and CA files before binding socket;
+                         - adds SOLARIS_EXPORTER_PORT, SOLARIS_EXPORTER_ADDR, and SOLARIS_EXPORTER_TEXTFILE_PATH env vars
+                           and graceful shutdown on SIGTERM/SIGINT.
+                         - TextFileCollector will warn if wrong metrics are detected
+                         - PrtdiagCollector RC will not be 0 if TimeOuted
 
 
 Written by Alexander Golikov for collecting SPARC Solaris metrics for Prometheus.
@@ -39,7 +55,7 @@ Written by Alexander Golikov for collecting SPARC Solaris metrics for Prometheus
 Tested on Solaris 11.3.25, 11.4.4, 11.4.41, 10u11(limited) SPARC.
 Also work on x86 platform, community-tested with Openindiana (x86) (OI-hipster-minimal-20201031.iso)
 
-This exporter provides info about:
+This exporter provides:
   - Solaris Zones CPU Usage with processor sets info (PerZoneCpuCollector);
   - Solaris Zones Virtual Memory (SWAP) Resource Capping (PerZoneCapsCollector);
   - Common CPU stats (CpuTimeCollector);
@@ -58,6 +74,7 @@ This exporter provides info about:
   - Get info from text files *.prom in folder provided by text_file_path var (TextFileCollector).
   - Inventory infirmation (InventoryCPUCollector, InventoryMemCollector, InventoryOSinfoCollector, DiskSpaceCollector)
   - Optional mutual TLS (mTLS / two-way SSL) authentication for Prometheus scraping (via SOLARIS_EXPORTER_SSL_* env vars).
+  - Configuration via environment variables SOLARIS_EXPORTER_ADDR, SOLARIS_EXPORTER_PORT, SOLARIS_EXPORTER_TEXTFILE_PATH
 
 
 Installation. To use this exporter you need python2.7 or python3.x and its modules prometheus_client, psutil.
@@ -152,6 +169,7 @@ import subprocess
 import threading
 import socket
 #SslFix Import ssl and sys for Python 2.7/3.3/3.7 mTLS support and error logging
+import signal
 import ssl
 import sys
 import psutil
@@ -163,12 +181,14 @@ from prometheus_client import start_http_server
 from glob import glob
 from collections import namedtuple
 
-exporter_port = 9100
-text_file_path = '/opt/solaris_exporter/'
+exporter_port = int(os.environ.get('SOLARIS_EXPORTER_PORT', 9100))
+exporter_addr = os.environ.get('SOLARIS_EXPORTER_ADDR', '0.0.0.0')
+text_file_path = os.environ.get('SOLARIS_EXPORTER_TEXTFILE_PATH', '/opt/solaris_exporter/')
 #SslFix Optional mTLS certificate paths (also configurable via env vars); leave empty for plain HTTP
 ssl_certfile = os.environ.get('SOLARIS_EXPORTER_SSL_CERT', '')
 ssl_keyfile = os.environ.get('SOLARIS_EXPORTER_SSL_KEY', '')
 ssl_cafile = os.environ.get('SOLARIS_EXPORTER_SSL_CA', '')
+
 dictionaries_refresh_interval_sec = 600
 disk_operations_dictionary = {
     'reads': 'number of read operations',
@@ -211,55 +231,80 @@ def run_shell_command(commandline, timeout):
     Example:
     output, task_return_code, task_timeouted = run_shell_command('shell command text', timeout)
     """
-    output = ""
+    output = b""
     task_timeouted = False
     task_return_code = 100
     FNULL = open(os.devnull, 'w')
     try:
-        task = subprocess.Popen(commandline.split(), shell=False, stdout=subprocess.PIPE, stderr=FNULL)
-    except OSError:
-        task_return_code = 101
-        return "", task_return_code, task_timeouted
+        try:
+            task = subprocess.Popen(commandline.split(), shell=False, stdout=subprocess.PIPE, stderr=FNULL)
+        except OSError:
+            task_return_code = 101
+            return "", task_return_code, task_timeouted
 
-    task_stop_time = time.time() + timeout
+        task_stop_time = time.time() + timeout
+        # Use an event to accurately track whether the killer thread terminated the process
+        timeout_event = threading.Event()
 
-    def killer_for_task(task, task_stop_time):
-        while task.poll() is None and time.time() < task_stop_time:
-            time.sleep(0.1)
-        if time.time() > task_stop_time:
-            try:
-                task.kill()
+        def killer_for_task(task, task_stop_time, timeout_event):
+            while task.poll() is None and time.time() < task_stop_time:
+                time.sleep(0.1)
+            if task.poll() is None and time.time() >= task_stop_time:
+                timeout_event.set()
                 try:
-                    task.stdout.close()
-                except (ValueError, IOError) as e:
+                    task.kill()
+                    try:
+                        task.stdout.close()
+                    except (ValueError, IOError):
+                        pass
+                except OSError:
                     pass
-            except OSError:
-                pass
 
-    killer_job = threading.Thread(target=killer_for_task, args=(task, task_stop_time))
-    killer_job.start()
+        killer_job = threading.Thread(target=killer_for_task, args=(task, task_stop_time, timeout_event))
+        killer_job.start()
 
-    # Wait for subprocess complete. Timeout is controlled by thread killer_job
-    try:
-        output = task.communicate()[0]
+        # Wait for subprocess complete. Timeout is controlled by thread killer_job
+        try:
+            output = task.communicate()[0] or b""
+        except ValueError:
+            pass
 
-    except ValueError:
-        pass
+        killer_job.join()
 
-    killer_job.join()
-    FNULL.close()
+        if timeout_event.is_set():
+            task_timeouted = True
+        else:
+            task_return_code = task.returncode
 
-    if time.time() >= task_stop_time:
-        task_timeouted = True
-    else:
-        task_return_code = task.returncode
+        try:
+            task.stdout.close()
+        except ValueError:
+            pass
+    finally:
+        # Always close FNULL even if subprocess.Popen raises OSError
+        FNULL.close()
 
-    try:
-        task.stdout.close()
-    except ValueError:
-        pass
+    # Decode with errors='replace' to prevent UnicodeDecodeError on non-UTF-8 hardware/firmware strings
+    if not isinstance(output, str):
+        output = output.decode('utf-8', errors='replace')
+    return output, task_return_code, task_timeouted
 
-    return output.decode('utf-8'), task_return_code, task_timeouted
+
+def parse_kstat_line(line):
+    """
+    Safely parse a single 'kstat -p' output line into (kstatkey_list, value).
+    Returns (None, None) if the line is empty or malformed.
+    """
+    if not line:
+        return None, None
+    kstatkeyvalue = line.split("\t")
+    if len(kstatkeyvalue) < 2:
+        return None, None
+    kstatkeyvalue[0] = re.sub('[ ,!=]', '_', kstatkeyvalue[0]).replace(",", ".")
+    kstatkey = kstatkeyvalue[0].split(":")
+    if len(kstatkey) < 4:
+        return None, None
+    return kstatkey, kstatkeyvalue[1]
 
 
 def get_disk_dictionary():
@@ -390,14 +435,14 @@ class DiskIOCollector(object):
             if task_return_code == 0 and task_timeouted is False:
                 lines = output.splitlines()
                 for line in lines:
-                    kstatkeyvalue = line.split("\t")
-                    kstatkeyvalue[0] = re.sub('[ ,!=]', '_', kstatkeyvalue[0]).replace(",", ".")
-                    kstatkey = kstatkeyvalue[0].split(":")
+                    # Validate kstat line format before accessing elements
+                    kstatkey, value = parse_kstat_line(line)
+                    if kstatkey is None:
+                        continue
                     driver = kstatkey[0]
                     # instance = kstatkey[1]
                     name = kstatkey[2]
                     statistic = kstatkey[3]
-                    value = kstatkeyvalue[1]
 
                     # skip useless values
                     if value == "" or value == "disk":
@@ -455,14 +500,14 @@ class DiskErrorCollector(object):
                 lines = output.splitlines()
 
                 for line in lines:
-                    kstatkeyvalue = line.split("\t")  # sderr:58:sd58,err:Transport Errors
-                    kstatkeyvalue[0] = re.sub('[ ,!=]', '_', kstatkeyvalue[0]).replace(",", ".")
-                    kstatkey = kstatkeyvalue[0].split(":")
+                    # Validate kstat line format before accessing elements (e.g., sderr:58:sd58,err:Transport Errors)
+                    kstatkey, value = parse_kstat_line(line)
+                    if kstatkey is None:
+                        continue
                     module = kstatkey[0].replace('err', '')
                     # instance = kstatkey[1]
                     name = kstatkey[2].replace('_err', '')
                     statistic = kstatkey[3]
-                    value = kstatkeyvalue[1]
 
                     # resolve admin_name and admin_desc via dictionary
                     try:
@@ -479,6 +524,7 @@ class DiskErrorCollector(object):
                 if task_timeouted:
                     self.disk_er_collector_timeouts.inc()
             yield disk_errors
+
 
 
 class CpuLoadCollector(object):
@@ -600,19 +646,22 @@ def psutil_local_swap_memory():
     stdout, stderr = p.communicate()
     FNULL.close()
     stdout = stdout.decode('utf-8')
-    if p.returncode != 0:
-        total = free = 0
+    total = free = 0
+    #if p.returncode != 0:
+        # do nothing
         # raise RuntimeError("'swap -l' failed (retcode=%s)" % p.returncode)
-    else:
+    if p.returncode == 0:
         lines = stdout.strip().split('\n')[1:]
         # if not lines:
         #    raise RuntimeError('no swap device(s) configured')
-        total = free = 0
         for line in lines:
-            line = line.split()
-            t, f = line[3:5]
-            total += int(int(t) * 512)
-            free += int(int(f) * 512)
+            try:
+                line = line.split()
+                t, f = line[3:5]
+                total += int(int(t) * 512)
+                free += int(int(f) * 512)
+            except (IndexError, ValueError): 
+                continue
     used = total - free
 
     try:
@@ -749,6 +798,8 @@ class InventoryMemCollector(object):
     """
     # timeout how match seconds is allowed to collect data
     max_time_to_run = 4
+    # cache heavy prtconf physical memory output for 600 seconds
+    prtconf_cache_ttl_sec = 600
     #CompFix Define missing error and timeout counters referenced in collect()
     inventory_mem_collector_timeouts = Counter('solaris_exporter_inventory_memory_timeouts',
                                                'Number of times when collector ran' +
@@ -758,6 +809,13 @@ class InventoryMemCollector(object):
                                              ' with errors')
     inventory_mem_collector_run_time = Gauge('solaris_exporter_inventory_memory_processing',
                                              'Time spent processing request')
+
+    def __init__(self):
+        # Protect cached prtconf memory value and timestamp across concurrent scrape threads
+        self._lock = threading.Lock()
+        self._run_lock = threading.Lock()
+        self._cached_mem = 0
+        self._last_prtconf_time = 0.0
 
     def collect(self):
         with self.inventory_mem_collector_run_time.time():
@@ -784,26 +842,41 @@ class InventoryMemCollector(object):
                         except (IndexError, ValueError):
                             swap = 0
 
-            mem = 0
-            output, task_return_code, task_timeouted = run_shell_command("/usr/sbin/prtconf",
-                                                                         self.max_time_to_run)
-            if task_return_code == 0 and task_timeouted is False:
-                lines = output.splitlines()
-                for line in lines:
-                    line = line.strip()
-                    if any(s in line for s in ['Megabytes']):
-                        #CompFix Split on arbitrary whitespace instead of a single space
-                        memkeyvalue = line.split()
-                        try:
-                            mem = memkeyvalue[2]
-                            mem = round(float(mem) / 1024, 1)
-                        #CompFix Wrap multiple exception types in parentheses for Python 2/3 compatibility
-                        except (IndexError, ValueError):
-                            mem = 0
-            else:
-                self.inventory_mem_collector_errors.inc()
-                if task_timeouted:
-                    self.inventory_mem_collector_timeouts.inc()
+            now = time.time()
+            with self._lock:
+                is_expired = (now - self._last_prtconf_time) >= self.prtconf_cache_ttl_sec
+
+            # Refresh heavy prtconf only when TTL expires and no other thread is already running it
+            if is_expired and self._run_lock.acquire(False):
+                try:
+                    output, task_return_code, task_timeouted = run_shell_command("/usr/sbin/prtconf",
+                                                                                 self.max_time_to_run)
+                    if task_return_code == 0 and task_timeouted is False:
+                        parsed_mem = 0
+                        lines = output.splitlines()
+                        for line in lines:
+                            line = line.strip()
+                            if any(s in line for s in ['Megabytes']):
+                                #CompFix Split on arbitrary whitespace instead of a single space
+                                memkeyvalue = line.split()
+                                try:
+                                    parsed_mem = memkeyvalue[2]
+                                    parsed_mem = round(float(parsed_mem) / 1024, 1)
+                                #CompFix Wrap multiple exception types in parentheses for Python 2/3 compatibility
+                                except (IndexError, ValueError):
+                                    parsed_mem = 0
+                        with self._lock:
+                            self._cached_mem = parsed_mem
+                            self._last_prtconf_time = time.time()
+                    else:
+                        self.inventory_mem_collector_errors.inc()
+                        if task_timeouted:
+                            self.inventory_mem_collector_timeouts.inc()
+                finally:
+                    self._run_lock.release()
+
+            with self._lock:
+                mem = self._cached_mem
 
             if swap == 0 or mem < swap:
                 inventory_mem = mem
@@ -834,11 +907,11 @@ class InventoryOSinfoCollector(object):
             # pretty_name
             with open('/etc/release', 'r') as text_object:
                 output = text_object.read()
-                text_object.close()
-                lines = output.splitlines()
-                #CompFix Guard against IndexError if /etc/release is empty
-                if lines:                
-                    pretty_name = lines[0].strip()
+                
+            lines = output.splitlines()
+            #CompFix Guard against IndexError if /etc/release is empty
+            if lines:                
+                pretty_name = lines[0].strip()
 
             inventory_os = GaugeMetricFamily("solaris_exporter_inventory_osinfo", 'os inventory information',
                                              labels=['host', 'pretty_name', 'uname_v', 'model', 'virttype', 'vmname'])
@@ -916,14 +989,15 @@ def get_pset_dictionary():
     output, return_code, timeouted = run_shell_command("kstat -p -c misc unix::pset:ncpus", 5)
     lines = output.splitlines()
     for line in lines:
-        kstatkeyvalue = line.split("\t")
-        kstatkeyvalue[0] = re.sub('[ ,!=]', '_', kstatkeyvalue[0]).replace(",", ".")
-        kstatkey = kstatkeyvalue[0].split(":")
+        # Validate kstat line format before accessing elements
+        kstatkey, value = parse_kstat_line(line)
+        if kstatkey is None:
+            continue
         # kstatkey[0] always set to 'unix'
         pset_number = kstatkey[1]
         # kstatkey[2] always set to 'pset'
         # kstatkey[3] always set to 'ncpus'
-        value = kstatkeyvalue[1]  # cpu number in pset
+        # value is cpu number in pset
         pset_dictionary[pset_number] = float(value)
     return pset_dictionary
 
@@ -957,9 +1031,10 @@ class PerZoneCpuCollector(object):
             if task_return_code == 0 and task_timeouted is False:
                 lines = output.splitlines()
                 for line in lines:
-                    kstatkeyvalue = line.split("\t")
-                    kstatkeyvalue[0] = re.sub('[ ,!=]', '_', kstatkeyvalue[0]).replace(",", ".")
-                    kstatkey = kstatkeyvalue[0].split(":")
+                    # Validate kstat line format before accessing elements
+                    kstatkey, value = parse_kstat_line(line)
+                    if kstatkey is None:
+                        continue
                     # kstatkey[0]            # always set to 'cpu'
                     # kstatkey[1]            # zone_sys_number or cpu_number
                     # kstatkey[2]            # 'sys_zone_21' or 'sys_zone_accum' or 'sys_zone_pset_0_accum'
@@ -972,7 +1047,6 @@ class PerZoneCpuCollector(object):
                         continue
                     zone_sys_number = re.sub(r'^sys_zone_([0-9]+)$', r'\1', kstatkey[2])
                     statistic = kstatkey[3]
-                    value = kstatkeyvalue[1]
                     if statistic == 'zonename':
                         zonename_dict[zone_sys_number] = value
                         continue
@@ -1033,26 +1107,31 @@ class PerZoneCapsCollector(object):
             if task_return_code == 0 and task_timeouted is False:
                 lines = output.splitlines()
                 for line in lines:
-                    kstatkeyvalue = line.split("\t")
-                    kstatkeyvalue[0] = re.sub('[ ,!=]', '_', kstatkeyvalue[0]).replace(",", ".")
-                    kstatkey = kstatkeyvalue[0].split(":")
+                    # Validate kstat line format before accessing elements
+                    kstatkey, value = parse_kstat_line(line)
+                    if kstatkey is None:
+                        continue
                     # kstatkey[0]            # always set to 'caps'
                     # kstatkey[1]            # zone_sys_number
                     # kstatkey[2]            # 'swapresv_zone_28' or 'nprocs_zone_18'
                     # kstatkey[3]            # 'zonename', 'usage' or 'value' text
                     zone_sys_number = kstatkey[1]
-                    value = kstatkeyvalue[1]
 
-                    if kstatkey[2].startswith('nprocs_zone'):
-                        statistic = 'nprocs_current'
-                    else:
-                        if kstatkey[3] == 'value':
-                            statistic = 'swap_limit_bytes'
-                        elif kstatkey[3] == 'usage':
-                            statistic = 'swap_usage_bytes'
+                    # Handle zonename before determining metric statistic
                     if kstatkey[3] == 'zonename':
                         zonename_dict[zone_sys_number] = value
                         continue
+
+                    if kstatkey[2].startswith('nprocs_zone'):
+                        statistic = 'nprocs_current'
+                    elif kstatkey[3] == 'value':
+                        statistic = 'swap_limit_bytes'
+                    elif kstatkey[3] == 'usage':
+                        statistic = 'swap_usage_bytes'
+                    else:
+                        # Skip unexpected kstat statistics to avoid UnboundLocalError
+                        continue
+
                     # create new nested dictionary for zone_sys_name, or preserve it if it exists
                     per_zone_caps_dict[zone_sys_number] = per_zone_caps_dict.get(zone_sys_number, {})
                     # add value to nested dictionary of statistic for zone_sys_name
@@ -1132,23 +1211,24 @@ class SVCSCollector(object):
 
     def collect(self):
         with self.svcs_x_collector_run_time.time():
-            output, task_return_code, task_timeouted = run_shell_command('/usr/bin/svcs -x',
-                                                                         self.max_time_to_run)
-            if task_return_code == 0 and task_timeouted is False:
-                lines = output.splitlines()
-                svcs_x = GaugeMetricFamily("solaris_exporter_svcs_x_failed_services",
-                                           'failed services counter in svcs -x',
-                                           labels=['host'])
-                svcs_fail = 0
-                for line in lines:
-                    if line.strip().startswith('svc:'):
-                        svcs_fail += 1
-                svcs_x.add_metric([host_name], float(svcs_fail))
-            else:
+            output, task_return_code, task_timeouted = run_shell_command('/usr/bin/svcs -x', self.max_time_to_run)
+
+            svcs_x = GaugeMetricFamily(
+                "solaris_exporter_svcs_x_failed_services",
+                'failed services counter in svcs -x',
+                labels=['host']
+            )
+
+            if task_return_code != 0 or task_timeouted:
                 self.svcs_x_collector_errors.inc()
                 if task_timeouted:
                     self.svcs_x_collector_timeouts.inc()
-        yield svcs_x
+            else:
+                svcs_fail = sum(1 for line in output.splitlines() if line.strip().startswith('svc:'))
+                svcs_x.add_metric([host_name], float(svcs_fail))
+
+            yield svcs_x
+        
 
 
 class FmadmCollector(object):
@@ -1288,29 +1368,44 @@ class PrtdiagCollector(object):
     """
     # timeout how match seconds is allowed to collect data
     max_time_to_run = 50
+    # cache prtdiag result for 600 seconds regardless of Prometheus scrape_interval (prtdiag is heavy)
+    cache_ttl_sec = 600
     prtdiag_collector_timeouts = Counter('solaris_exporter_prtdiag_timeouts', 'timeouts')
     prtdiag_collector_run_time = Gauge('solaris_exporter_prtdiag_processing', 'Time spent processing request')
 
-    its_time_to_run_now = 0
-    # repeat prtdiag only after each 60 times, write result from cache instead (prtdiag is heavy)
-    repeat_prtdiag_after_times = 60
+    def __init__(self):
+        # Protect TTL timestamp and cached prtdiag state across concurrent scrape threads
+        self._lock = threading.Lock()
+        self._run_lock = threading.Lock()
+        self._last_run_time = 0.0
+        self._return_code = 0
 
     def collect(self):
-        global prtdiag_return_code
-        global prtdiag_timeouted
-        if self.its_time_to_run_now == 0:
-            with self.prtdiag_collector_run_time.time():
-                prtdiag_output, prtdiag_return_code, prtdiag_timeouted = run_shell_command('/usr/sbin/prtdiag -v',
-                                                                                           self.max_time_to_run)
-                if prtdiag_timeouted is True:
-                    self.prtdiag_collector_timeouts.inc()
-        self.its_time_to_run_now += 1
-        self.its_time_to_run_now %= self.repeat_prtdiag_after_times
+        now = time.time()
+        with self._lock:
+            is_expired = (now - self._last_run_time) >= self.cache_ttl_sec
 
-        if prtdiag_timeouted is False:
-            prtdiag = GaugeMetricFamily("solaris_exporter_prtdiag_rc", 'prtdiag return code', labels=['host'])
-            prtdiag.add_metric([host_name], float(prtdiag_return_code))
-            yield prtdiag
+        # Non-blocking acquire ensures only one thread runs heavy prtdiag when TTL expires
+        if is_expired and self._run_lock.acquire(False):
+            try:
+                with self.prtdiag_collector_run_time.time():
+                    prtdiag_output, rc, timeouted = run_shell_command('/usr/sbin/prtdiag -v',
+                                                                      self.max_time_to_run)
+                    if timeouted:
+                        self.prtdiag_collector_timeouts.inc()
+                        rc = 100
+                    with self._lock:
+                        self._return_code = rc
+                        self._last_run_time = time.time()
+            finally:
+                self._run_lock.release()
+
+        with self._lock:
+            rc = self._return_code
+
+        prtdiag = GaugeMetricFamily("solaris_exporter_prtdiag_rc", 'prtdiag return code', labels=['host'])
+        prtdiag.add_metric([host_name], float(rc))
+        yield prtdiag
 
 
 class TextFileCollector(object):
@@ -1322,14 +1417,15 @@ class TextFileCollector(object):
     def collect(self):
         with self.TextFileCollector_run_time.time():
             fpath = text_file_path
-            fnames = glob(fpath + '*.prom')
+            fnames = glob(os.path.join(fpath, '*.prom'))
             for file_name_r in fnames:
-                # filename to open for read
-                with open(file_name_r, 'r') as text_object:
-                    output = text_object.read()
+                try:
+                    with open(file_name_r, 'r') as text_object:
+                        output = text_object.read()
                     for family in text_string_to_metric_families(output):
                         yield family
-                    text_object.close()
+                except Exception as e:
+                    print('Failed to parse textfile ' + file_name_r + ': ' + str(e))
 
 
 class LdomsLsCollector(object):
@@ -1356,6 +1452,8 @@ class LdomsLsCollector(object):
                 lines = output.splitlines()
                 for line in lines:
                     keyvalue = line.split("|")
+                    if not keyvalue:
+                        continue
                     if keyvalue[0].startswith('VERSION '):
                         ldm_version = keyvalue[0].split(" ")[1].split(".")
                         # TODO: compatible version check here, tested for VERSION 1.21
@@ -1366,9 +1464,19 @@ class LdomsLsCollector(object):
                         continue
                     if keyvalue[0] == "DOMAIN":
                         # DOMAIN|name=dom50|state=active|flags=-n----|cons=5001|ncpu=88|mem=182536110080|util=5.7|uptime=17930944|norm_util=5.7
-                        ldom_name = keyvalue[1].split("=")[1]
+                        # Parse key=value pairs into a dictionary to avoid rigid index dependencies
+                        domain_data = {}
+                        for item in keyvalue[1:]:
+                            if "=" in item:
+                                k, v = item.split("=", 1)
+                                domain_data[k] = v
 
-                        ldom_state = keyvalue[2].split("=")[1]
+                        ldom_name = domain_data.get("name")
+                        if not ldom_name:
+                            # Skip malformed domain entries without a name
+                            continue
+
+                        ldom_state = domain_data.get("state", "")
                         if ldom_state == "active":
                             ldom_state = 0
                         elif ldom_state == "bound":
@@ -1380,7 +1488,8 @@ class LdomsLsCollector(object):
 
                         # ldom flags is coded flag-state of domain, see comments
                         ldom_flags = 0
-                        ldom_flags_all = keyvalue[3].split("=")[1]
+                        # Pad flags string to at least 6 characters to safely prevent IndexError
+                        ldom_flags_all = domain_data.get("flags", "").ljust(6, "-")
 
                         # should be not less then 4 - number of flag variants per position
                         ldom_flags_code_base = 10
@@ -1435,37 +1544,42 @@ class LdomsLsCollector(object):
                         elif ldom_flags_all[5] == 'e':
                             ldom_flags = ldom_flags + 3
 
-                        ldom_cons = keyvalue[4].split("=")[1]
+                        ldom_cons = domain_data.get("cons", "")
                         if ldom_cons == "UART":
                             ldom_cons = -1
                         elif ldom_cons == "":
                             ldom_cons = 0
 
-                        ldom_ncpu = keyvalue[5].split("=")[1]
+                        ldom_ncpu = domain_data.get("ncpu", "")
                         if ldom_ncpu == "":
                             ldom_ncpu = 0
-                        ldom_mem = keyvalue[6].split("=")[1]
+                        ldom_mem = domain_data.get("mem", "")
                         if ldom_mem == "":
                             ldom_mem = 0
-                        ldom_util = keyvalue[7].split("=")[1]
+                        ldom_util = domain_data.get("util", "")
                         if ldom_util == "":
                             ldom_util = "-1"
-                        ldom_uptime = keyvalue[8].split("=")[1]
+                        ldom_uptime = domain_data.get("uptime", "")
                         if ldom_uptime == "":
                             ldom_uptime = "-1"
-                        ldom_norm_util = keyvalue[9].split("=")[1]
+                        ldom_norm_util = domain_data.get("norm_util", "")
                         if ldom_norm_util == "":
                             ldom_norm_util = "-1"
 
                         # print("ldom " + ldom_name + " uptime '" + ldom_uptime + "'")
-                        ldoms.add_metric([ldom_name, "ncpu", host_name], float(ldom_ncpu))
-                        ldoms.add_metric([ldom_name, "mem", host_name], float(ldom_mem))
-                        ldoms.add_metric([ldom_name, "util", host_name], float(ldom_util))
-                        ldoms.add_metric([ldom_name, "uptime_seconds", host_name], float(ldom_uptime))
-                        ldoms.add_metric([ldom_name, "norm_util", host_name], float(ldom_norm_util))
-                        ldoms.add_metric([ldom_name, "state", host_name], float(ldom_state))
-                        ldoms.add_metric([ldom_name, "flags", host_name], float(ldom_flags))
-                        ldoms.add_metric([ldom_name, "console_port", host_name], float(ldom_cons))
+                        try:
+                            ldoms.add_metric([ldom_name, "ncpu", host_name], float(ldom_ncpu))
+                            ldoms.add_metric([ldom_name, "mem", host_name], float(ldom_mem))
+                            ldoms.add_metric([ldom_name, "util", host_name], float(ldom_util))
+                            ldoms.add_metric([ldom_name, "uptime_seconds", host_name], float(ldom_uptime))
+                            ldoms.add_metric([ldom_name, "norm_util", host_name], float(ldom_norm_util))
+                            ldoms.add_metric([ldom_name, "state", host_name], float(ldom_state))
+                            ldoms.add_metric([ldom_name, "flags", host_name], float(ldom_flags))
+                            ldoms.add_metric([ldom_name, "console_port", host_name], float(ldom_cons))
+                        except ValueError:
+                            # Increment error counter if numeric conversion fails on unexpected field format
+                            self.ldom_collector_errors.inc()
+                            continue
 
             else:
                 self.ldom_collector_errors.inc()
@@ -1612,19 +1726,31 @@ def start_http_server(port, addr='', registry=REGISTRY, certfile='', keyfile='',
             if hasattr(self.connection, 'do_handshake'):
                 self.connection.do_handshake()
 
-    httpd = _ThreadingSimpleServer((addr, port), _MTLSHandler)
     if any([certfile, keyfile, cafile]):
         if not all([certfile, keyfile, cafile]):
             raise ValueError(
                 'Incomplete mTLS configuration: SOLARIS_EXPORTER_SSL_CERT, '
                 'SOLARIS_EXPORTER_SSL_KEY, and SOLARIS_EXPORTER_SSL_CA must all be set'
             )
+        #SslFix Validate certificate, key, and CA files exist and are readable before binding socket
+        for env_name, file_path in (
+            ('SOLARIS_EXPORTER_SSL_CERT', certfile),
+            ('SOLARIS_EXPORTER_SSL_KEY', keyfile),
+            ('SOLARIS_EXPORTER_SSL_CA', cafile),
+        ):
+            if not os.path.isfile(file_path):
+                raise ValueError('mTLS file for ' + env_name + ' does not exist: ' + file_path)
+            if not os.access(file_path, os.R_OK):
+                raise ValueError('mTLS file for ' + env_name + ' is not readable: ' + file_path)
+
+    httpd = _ThreadingSimpleServer((addr, port), _MTLSHandler)
+    if any([certfile, keyfile, cafile]):
         httpd.socket = _wrap_mtls_socket(httpd.socket, certfile, keyfile, cafile)
     httpd.handle_error = my_http_error_handler
     t = threading.Thread(target=httpd.serve_forever)
     t.daemon = True
     t.start()
-
+    return httpd
 
 if __name__ == '__main__':
     assert psutil.SUNOS, 'This program is for Solaris OS only. See installation doc in its header'
@@ -1633,9 +1759,6 @@ if __name__ == '__main__':
     # this will be refreshed once in dictionaries_refresh_interval_sec
     disk_dictionary = get_disk_dictionary()
     pset_dictionary = get_pset_dictionary()
-
-    prtdiag_return_code = 0
-    prtdiag_timeouted = False
 
     # collectors enabled for all zones:
     collectors = [
@@ -1656,13 +1779,14 @@ if __name__ == '__main__':
         zones = zones.splitlines()
         for line in zones:
             zone = line.split(':')
+            if len(zone) < 2: continue
             # print(zone)
             zone = zone[1]
             if zone != "global":
                 nzones += 1
 
     ldoms, rc, timeouted = run_shell_command('/usr/sbin/ldm list -p', 3)
-    if ldoms != "":
+    if rc == 0 and not timeouted and ldoms != "":
         collectors.extend([
             LdomsLsCollector(),
         ])
@@ -1677,12 +1801,18 @@ if __name__ == '__main__':
             DiskIOCollector(),
             DiskErrorCollector(),
             ZpoolCollector(),
-            FCinfoCollector(),
-            FmadmCollector(),
-            PrtdiagCollector(),
-            MetaDBCollector(),
-            MetaStatCollector(),
         ])
+        # Register hardware/storage/SVM collectors only if their binaries exist on the system
+        optional_global_collectors = (
+            ('/usr/sbin/mpathadm', FCinfoCollector),
+            ('/usr/sbin/fmadm', FmadmCollector),
+            ('/usr/sbin/prtdiag', PrtdiagCollector),
+            ('/usr/sbin/metadb', MetaDBCollector),
+            ('/usr/sbin/metastat', MetaStatCollector),
+        )
+        for bin_path, collector_cls in optional_global_collectors:
+            if os.path.exists(bin_path) and os.access(bin_path, os.X_OK):
+                collectors.append(collector_cls())
 
     # enable zone collectors only if global zones have localzones or we are running inside localzone
     if nzones > 0 or zonename != "global":
@@ -1693,8 +1823,9 @@ if __name__ == '__main__':
 
     # start webserver and register selected collectors in prometheus.client library
     #SslFix Pass optional mTLS cert/key/CA paths; plain HTTP stays active when unset
-    start_http_server(
+    httpd = start_http_server(
         exporter_port,
+        addr=exporter_addr,
         certfile=ssl_certfile,
         keyfile=ssl_keyfile,
         cafile=ssl_cafile,
@@ -1702,12 +1833,28 @@ if __name__ == '__main__':
     for c in collectors:
         REGISTRY.register(c)
 
-    while True:
-        try:
-            time.sleep(dictionaries_refresh_interval_sec)
-            # this will be refresh dicts once in dictionaries_refresh_interval_sec
-            disk_dictionary = get_disk_dictionary()
-            pset_dictionary = get_pset_dictionary()
-        except KeyboardInterrupt:
-            print("\nExit Requested\n")
-            exit()
+    # Graceful shutdown handler for SIGTERM (Solaris SMF svcadm disable) and SIGINT
+    stop_event = threading.Event()
+
+    def _shutdown_handler(signum, frame):
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, _shutdown_handler)
+    signal.signal(signal.SIGINT, _shutdown_handler)
+
+    while not stop_event.is_set():
+        # Wait is interrupted immediately when SIGTERM or SIGINT arrives
+        stop_event.wait(dictionaries_refresh_interval_sec)
+        if stop_event.is_set():
+            break
+        # this will be refresh dicts once in dictionaries_refresh_interval_sec
+        new_disk_dictionary = get_disk_dictionary()
+        if new_disk_dictionary:
+            disk_dictionary = new_disk_dictionary               #prevent rewriting by empty dict
+        new_pset_dictionary = get_pset_dictionary()
+        if new_pset_dictionary:
+            pset_dictionary = new_pset_dictionary               #prevent rewriting by empty dict
+
+    print("\nExit Requested\n")
+    httpd.shutdown()
+    httpd.server_close()
