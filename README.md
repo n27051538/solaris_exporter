@@ -176,12 +176,12 @@ To use this exporter you need Python2.7 or Python3.x and its modules prometheus_
         scheme: https
         tls_config:
             # Verifying remote identity
-            ca_file:     ../keys/node_exporter_ssl/client/prom-client-ca
+            ca_file:     prom-client-ca
             # this server name is written to cert
             server_name: node_exporter
             # Asserting our identity
-            cert_file:   ../keys/node_exporter_ssl/server/prometheus_cert_signed
-            key_file:    ../keys/node_exporter_ssl/server/prometheus_key
+            cert_file:   prometheus_cert_signed
+            key_file:    prometheus_key
         file_sd_configs:
           - files:
             - 'inventory/static/hosts.yml'
