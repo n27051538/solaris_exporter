@@ -1492,6 +1492,59 @@ class _ThreadingSimpleServer(ThreadingMixIn, HTTPServer):
     allow_reuse_address = True
 
 
+#SslFix Enable ECDHE key exchange on older Python 2.7 / OpenSSL 1.0.2 builds (e.g., Solaris 11.3 SPARC T3)
+# where SSLContext lacks set_ecdh_curve() and disables ECDHE ciphers by default.
+# Falls back gracefully on platforms where OpenSSL was built without EC curves (Solaris 11.3 stock OpenSSL).
+def _enable_legacy_openssl_ecdhe(ctx):
+    if hasattr(ctx, 'set_ecdh_curve'):
+        try:
+            ctx.set_ecdh_curve('prime256v1')
+            return
+        except Exception:
+            pass
+
+    # Fallback for Python 2.7 builds without SSLContext.set_ecdh_curve():
+    # In CPython 2.7 (_ssl.c), PySSLContext stores the native OpenSSL (SSL_CTX *) pointer
+    # immediately after the PyObject header (ob_refcnt + ob_type -> offset 2 * sizeof(void*)).
+    try:
+        import ctypes
+        import ctypes.util
+
+        ssl_lib_path = ctypes.util.find_library('ssl') or 'libssl.so.1.0.0'
+        crypto_lib_path = ctypes.util.find_library('crypto') or 'libcrypto.so.1.0.0'
+        libssl = ctypes.CDLL(ssl_lib_path)
+        libcrypto = ctypes.CDLL(crypto_lib_path)
+
+        ptr_size = ctypes.sizeof(ctypes.c_void_p)
+        ssl_ctx_ptr = ctypes.c_void_p.from_address(id(ctx) + 2 * ptr_size).value
+        if not ssl_ctx_ptr:
+            return
+
+        # Try OpenSSL 1.0.2+ automatic curve selection: SSL_CTX_set_ecdh_auto(ctx, 1) -> ctrl(94, 1, NULL)
+        libssl.SSL_CTX_ctrl.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_long, ctypes.c_void_p]
+        libssl.SSL_CTX_ctrl.restype = ctypes.c_long
+        SSL_CTRL_SET_ECDH_AUTO = 94
+        if libssl.SSL_CTX_ctrl(ssl_ctx_ptr, SSL_CTRL_SET_ECDH_AUTO, 1, None) == 1:
+            return
+
+        # Explicit prime256v1 (NID_X9_62_prime256v1 = 415) fallback
+        NID_X9_62_prime256v1 = 415
+        libcrypto.EC_KEY_new_by_curve_name.argtypes = [ctypes.c_int]
+        libcrypto.EC_KEY_new_by_curve_name.restype = ctypes.c_void_p
+        libcrypto.EC_KEY_free.argtypes = [ctypes.c_void_p]
+        SSL_CTRL_SET_TMP_ECDH = 4
+
+        ec_key = libcrypto.EC_KEY_new_by_curve_name(NID_X9_62_prime256v1)
+        if ec_key:
+            try:
+                libssl.SSL_CTX_ctrl(ssl_ctx_ptr, SSL_CTRL_SET_TMP_ECDH, 0, ec_key)
+            finally:
+                libcrypto.EC_KEY_free(ec_key)
+    except Exception:
+        # Never break startup on platforms that do not need or support ctypes OpenSSL fallback
+        pass
+
+
 #SslFix Wrap listening socket for mutual TLS across Python 2.7, 3.3, and 3.7
 def _wrap_mtls_socket(sock, certfile, keyfile, cafile):
     if hasattr(ssl, 'SSLContext'):
@@ -1507,6 +1560,19 @@ def _wrap_mtls_socket(sock, certfile, keyfile, cafile):
             ctx.options |= ssl.OP_NO_TLSv1
         if hasattr(ssl, 'OP_NO_TLSv1_1'):
             ctx.options |= ssl.OP_NO_TLSv1_1
+        #SslFix Prefer modern ECDHE+AEAD ciphers where available, while allowing AES256-GCM-SHA384 on Solaris 11.3
+        _enable_legacy_openssl_ecdhe(ctx)
+        if hasattr(ctx, 'set_ciphers'):
+            try:
+                ctx.set_ciphers(
+                    'ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:'
+                    'ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:'
+                    'ECDHE-RSA-AES256-SHA384:ECDHE-RSA-AES128-SHA256:'
+                    'AES256-GCM-SHA384:AES128-GCM-SHA256:'
+                    '!aNULL:!eNULL:!MD5:!RC4:!3DES'
+                )
+            except Exception:
+                pass
         ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
         ctx.load_verify_locations(cafile=cafile)
         ctx.verify_mode = ssl.CERT_REQUIRED
@@ -1526,6 +1592,7 @@ def _wrap_mtls_socket(sock, certfile, keyfile, cafile):
         ca_certs=cafile,
         do_handshake_on_connect=False,
     )
+
 
 
 def start_http_server(port, addr='', registry=REGISTRY, certfile='', keyfile='', cafile=''):
