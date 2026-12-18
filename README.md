@@ -164,7 +164,7 @@ To use this exporter you need Python2.7 or Python3.x and its modules prometheus_
  - The best way to do all installation tasks on all nodes is Ansible. See tasks file install_solaris_exporter.yml as an example for creating role. You have to create Role and add all declared variables to it.
  
  
-## Prometheus configuration
+## Prometheus configuration (SSL is supported)
     rule_files:
        - 'alerts.solaris.yml'
     scrape_configs:
@@ -172,7 +172,16 @@ To use this exporter you need Python2.7 or Python3.x and its modules prometheus_
         scrape_interval: 60s
         scrape_timeout:  50s
         metrics_path: /
-        scheme: http
+        # scheme: http
+        scheme: https
+        tls_config:
+            # Verifying remote identity
+            ca_file:     ../keys/node_exporter_ssl/client/prom-client-ca
+            # this server name is written to cert
+            server_name: node_exporter
+            # Asserting our identity
+            cert_file:   ../keys/node_exporter_ssl/server/prometheus_cert_signed
+            key_file:    ../keys/node_exporter_ssl/server/prometheus_key
         file_sd_configs:
           - files:
             - 'inventory/static/hosts.yml'
