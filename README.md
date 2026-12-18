@@ -20,39 +20,32 @@ Also work on x86 platform, community-tested with Openindiana (x86) (OI-hipster-m
  - 2025 Jan 16. Added InventoryCPUCollector, InventoryMemCollector, InventoryOSinfoCollector
                   - all for inventory requests in prometheus
  - 2026 Dec 16. Added two-way SSL (mutual TLS / mTLS) support for secure metrics scraping.
-                MisSpellFix - Fixes the typo in the CpuTimeCollector statistic label ('oiwait' -> 'iowait') and removes
-                              trailing spaces in the CpuLoadCollector 'load5m' label.
-                CompFix - Wraps multiple exception types in parentheses (except (IndexError, ValueError):) in DiskSpaceCollector
-                          and InventoryMemCollector so the file parses under Python 3.3 and 3.7 as well as Python 2.7;
-                        - defines the missing inventory_mem_collector_timeouts and inventory_mem_collector_errors counters
-                          in InventoryMemCollector;
-                        - changes line.split(" ") to line.split() when parsing prctl and prtconf output;
-                        - prevents UnboundLocalError in NetworkCollector, PerZoneCpuCollector, FCinfoCollector, and
-                          get_disk_dictionary() on missing fields or error states;
-                        - guards against IndexError in get_disk_dictionary() and InventoryOSinfoCollector;
-                        - restricts MetaDBCollector fault flag checks ('W', 'D', 'M') to the flags column before '/dev/';
-                        - fixes missing parentheses on text_object.close() calls.
-                SslFix  - Adds optional mutual TLS (mTLS) support across Python 2.7, 3.3, and 3.7 without upgrading prometheus_client by extending
-                          _ThreadingSimpleServer and MetricsHandler.factory(registry), deferring do_handshake() to the worker thread inside setup(),
-                          enabling allow_reuse_address = True, logging actual exception details in my_http_error_handler, reading optional
-                          certificate paths from SOLARIS_EXPORTER_SSL_CERT, SOLARIS_EXPORTER_SSL_KEY, and SOLARIS_EXPORTER_SSL_CA
-                          (keeping plain HTTP active when unset, and raising ValueError on partial SSL configuration).
+   - **MisSpellFix**:
+     - Fixes the typo in the `CpuTimeCollector` statistic label (`'oiwait'` -> `'iowait'`) and removes trailing spaces in the `CpuLoadCollector` `'load5m'` label.
+   - **CompFix**:
+     - Wraps multiple exception types in parentheses (`except (IndexError, ValueError):`) in `DiskSpaceCollector` and `InventoryMemCollector` so the file parses under Python 3.3 and 3.7 as well as Python 2.7.
+     - Defines the missing `inventory_mem_collector_timeouts` and `inventory_mem_collector_errors` counters in `InventoryMemCollector`.
+     - Changes `line.split(" ")` to `line.split()` when parsing `prctl` and `prtconf` output.
+     - Prevents `UnboundLocalError` in `NetworkCollector`, `PerZoneCpuCollector`, `FCinfoCollector`, and `get_disk_dictionary()` on missing fields or error states.
+     - Guards against `IndexError` in `get_disk_dictionary()` and `InventoryOSinfoCollector`.
+     - Restricts `MetaDBCollector` fault flag checks (`'W'`, `'D'`, `'M'`) to the flags column before `'/dev/'`.
+     - Fixes missing parentheses on `text_object.close()` calls.
+   - **SslFix**:
+     - Adds optional mutual TLS (mTLS) support across Python 2.7, 3.3, and 3.7 without upgrading `prometheus_client` by extending `_ThreadingSimpleServer` and `MetricsHandler.factory(registry)`.
+     - Defers `do_handshake()` to the worker thread inside `setup()`, enables `allow_reuse_address = True`, and logs actual exception details in `my_http_error_handler`.
+     - Reads optional certificate paths from `SOLARIS_EXPORTER_SSL_CERT`, `SOLARIS_EXPORTER_SSL_KEY`, and `SOLARIS_EXPORTER_SSL_CA` (keeping plain HTTP active when unset, and raising `ValueError` on partial SSL configuration).
  - 2026 Dec 18. Reliability, caching, and runtime configuration improvements.
-                RelFix  - Prevents UnboundLocalError on errors/timeouts in SVCSCollector and on unexpected kstat keys
-                          in PerZoneCapsCollector;
-                        - adds parse_kstat_line() helper to prevent IndexError across all kstat collectors and get_pset_dictionary();
-                        - switches LdomsLsCollector to key=value dictionary parsing with flag padding and ValueError protection;
-                        - fixes FNULL file descriptor leak on OSError, prevents UnicodeDecodeError via errors='replace', and uses
-                          threading.Event for accurate timeout detection in run_shell_command();
-                        - replaces scrape-counter caching in PrtdiagCollector with thread-safe 600s TTL caching (returning non-zero RC on timeout),
-                          caches heavy prtconf output in InventoryMemCollector for 600s, and prevents overwriting cached dictionaries with empty dicts;
-                        - registers FCinfoCollector, FmadmCollector, PrtdiagCollector, MetaDBCollector, and MetaStatCollector
-                          only when their binaries exist and are executable on the system;
-                        - catches malformed `.prom` file parsing errors in TextFileCollector without failing the entire scrape;
-                        - validates existence and read permissions of mTLS certificate, key, and CA files before binding socket,
-                          and enables legacy ECDHE curve negotiation for OpenSSL 1.0.2 (Solaris 11.3);
-                        - adds SOLARIS_EXPORTER_PORT, SOLARIS_EXPORTER_ADDR, and SOLARIS_EXPORTER_TEXTFILE_PATH env vars
-                          and graceful shutdown on SIGTERM/SIGINT.
+   - **RelFix**:
+     - Prevents `UnboundLocalError` on errors/timeouts in `SVCSCollector` and on unexpected kstat keys in `PerZoneCapsCollector`.
+     - Adds `parse_kstat_line()` helper to prevent `IndexError` across all kstat collectors and `get_pset_dictionary()`.
+     - Switches `LdomsLsCollector` to `key=value` dictionary parsing with flag padding and `ValueError` protection.
+     - Fixes `FNULL` file descriptor leak on `OSError`, prevents `UnicodeDecodeError` via `errors='replace'`, and uses `threading.Event` for accurate timeout detection in `run_shell_command()`.
+     - Replaces scrape-counter caching in `PrtdiagCollector` with thread-safe 600s TTL caching (returning non-zero RC on timeout), caches heavy `prtconf` output in `InventoryMemCollector` for 600s, and prevents overwriting cached dictionaries with empty dicts.
+     - Registers `FCinfoCollector`, `FmadmCollector`, `PrtdiagCollector`, `MetaDBCollector`, and `MetaStatCollector` only when their binaries exist and are executable on the system.
+     - Catches malformed `.prom` file parsing errors in `TextFileCollector` without failing the entire scrape.
+     - Validates existence and read permissions of mTLS certificate, key, and CA files before binding socket, and enables legacy ECDHE curve negotiation for OpenSSL 1.0.2 (Solaris 11.3).
+     - Adds `SOLARIS_EXPORTER_PORT`, `SOLARIS_EXPORTER_ADDR`, and `SOLARIS_EXPORTER_TEXTFILE_PATH` env vars and graceful shutdown on `SIGTERM`/`SIGINT`.
+
     
     
 ## Provides:
